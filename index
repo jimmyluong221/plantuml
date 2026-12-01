@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PlantUML Editor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #1a1a1a;
+      color: #e0e0e0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 10px 16px;
+      background: #111;
+      border-bottom: 1px solid #333;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    header h1 { font-size: 15px; font-weight: 600; color: #fff; }
+    .spacer { flex: 1; }
+    button {
+      background: #2d6a4f;
+      color: #fff;
+      border: none;
+      padding: 6px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { background: #40916c; }
+    button.secondary { background: #333; }
+    button.secondary:hover { background: #444; }
+    .main { flex: 1; display: flex; overflow: hidden; }
+    .editor-pane, .preview-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .editor-pane { border-right: 1px solid #333; }
+    .pane-label {
+      padding: 5px 12px;
+      font-size: 11px;
+      color: #777;
+      background: #222;
+      border-bottom: 1px solid #333;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    textarea {
+      flex: 1;
+      width: 100%;
+      background: #1e1e1e;
+      color: #d4d4d4;
+      border: none;
+      padding: 12px;
+      font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+      font-size: 13.5px;
+      line-height: 1.5;
+      resize: none;
+      outline: none;
+    }
+    .preview-pane { background: #252525; overflow: auto; }
+    #preview {
+      padding: 24px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      min-height: 100%;
+    }
+    #preview img {
+      max-width: 100%;
+      background: #fff;
+      border-radius: 6px;
+      box-shadow: 0 4px 20px rgba(0,0,0,0.45);
+    }
+    #preview .msg {
+      color: #888;
+      font-family: monospace;
+      padding: 40px 20px;
+      text-align: center;
+    }
+    #preview .error { color: #ff6b6b; white-space: pre-wrap; }
+    .status {
+      padding: 4px 12px;
+      font-size: 11px;
+      color: #555;
+      background: #111;
+      border-top: 1px solid #333;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>PlantUML Editor</h1>
+    <div class="spacer"></div>
+    <button class="secondary" onclick="loadExample()">Example</button>
+    <button class="secondary" onclick="copyCode()">Copy</button>
+    <button onclick="renderNow()">Render</button>
+  </header>
+
+  <div class="main">
+    <div class="editor-pane">
+      <div class="pane-label">Code</div>
+      <textarea id="code" spellcheck="false">@startuml
+actor User
+participant "Browser" as Browser
+participant "plantuml.com" as Server
+
+User -> Browser: type PlantUML
+Browser -> Browser: encode + deflate
+Browser -> Server: GET /svg/{encoded}
+Server --> Browser: SVG image
+Browser --> User: live preview
+
+note right of Browser
+  Zero install.
+  Just open this HTML file.
+end note
+@enduml</textarea>
+    </div>
+    <div class="preview-pane">
+      <div class="pane-label">Preview</div>
+      <div id="preview"><div class="msg">Rendering…</div></div>
+    </div>
+  </div>
+
+  <div class="status" id="status">Ready</div>
+
+  <script>
+    // ── PlantUML text → URL encoding ───────────────────────────────────────
+    // Official algorithm: UTF-8 → deflate-raw → custom base64
+
+    function encode6bit(b) {
+      if (b < 10) return String.fromCharCode(48 + b);       // 0-9
+      b -= 10;
+      if (b < 26) return String.fromCharCode(65 + b);       // A-Z
+      b -= 26;
+      if (b < 26) return String.fromCharCode(97 + b);       // a-z
+      b -= 26;
+      if (b === 0) return "-";
+      if (b === 1) return "_";
+      return "?";
+    }
+
+    function append3bytes(b1, b2, b3) {
+      const c1 = b1 >> 2;
+      const c2 = ((b1 & 0x3) << 4) | (b2 >> 4);
+      const c3 = ((b2 & 0xf) << 2) | (b3 >> 6);
+      const c4 = b3 & 0x3f;
+      return encode6bit(c1 & 0x3f) + encode6bit(c2 & 0x3f) +
+             encode6bit(c3 & 0x3f) + encode6bit(c4 & 0x3f);
+    }
+
+    function encode64(data) {
+      let r = "";
+      for (let i = 0; i < data.length; i += 3) {
+        if (i + 2 === data.length)
+          r += append3bytes(data.charCodeAt(i), data.charCodeAt(i + 1), 0);
+        else if (i + 1 === data.length)
+          r += append3bytes(data.charCodeAt(i), 0, 0);
+        else
+          r += append3bytes(data.charCodeAt(i), data.charCodeAt(i + 1), data.charCodeAt(i + 2));
+      }
+      return r;
+    }
+
+    async function plantumlEncode(text) {
+      // 1. UTF-8
+      const utf8 = new TextEncoder().encode(text);
+
+      // 2. deflate-raw (modern browsers)
+      if (typeof CompressionStream === "undefined") {
+        throw new Error("Browser too old – needs CompressionStream (Chrome/Firefox/Edge)");
+      }
+      const stream = new Blob([utf8]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+      const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+
+      // 3. binary string → PlantUML base64
+      let bin = "";
+      for (let i = 0; i < compressed.length; i++) bin += String.fromCharCode(compressed[i]);
+      return encode64(bin);
+    }
+
+    // ── UI ─────────────────────────────────────────────────────────────────
+    const $code    = document.getElementById("code");
+    const $preview = document.getElementById("preview");
+    const $status  = document.getElementById("status");
+    let timer = null;
+
+    async function render() {
+      const text = $code.value.trim();
+      if (!text) {
+        $preview.innerHTML = '<div class="msg error">Empty</div>';
+        return;
+      }
+
+      $status.textContent = "Encoding…";
+      $preview.innerHTML = '<div class="msg">Rendering…</div>';
+
+      try {
+        const encoded = await plantumlEncode(text);
+        const url = "https://www.plantuml.com/plantuml/svg/" + encoded;
+
+        const img = new Image();
+        img.onload = () => {
+          $preview.innerHTML = "";
+          $preview.appendChild(img);
+          $status.textContent = "OK · " + new Date().toLocaleTimeString();
+        };
+        img.onerror = () => {
+          // fallback to PNG
+          const img2 = new Image();
+          img2.onload = () => {
+            $preview.innerHTML = "";
+            $preview.appendChild(img2);
+            $status.textContent = "OK (PNG) · " + new Date().toLocaleTimeString();
+          };
+          img2.onerror = () => {
+            $preview.innerHTML = '<div class="msg error">Render failed.\nCheck syntax.</div>';
+            $status.textContent = "Error";
+          };
+          img2.src = "https://www.plantuml.com/plantuml/png/" + encoded;
+        };
+        img.src = url;
+      } catch (e) {
+        $preview.innerHTML = `<div class="msg error">${e.message}</div>`;
+        $status.textContent = "Error";
+      }
+    }
+
+    function renderNow() {
+      clearTimeout(timer);
+      render();
+    }
+
+    function loadExample() {
+      $code.value = `@startuml
+skinparam backgroundColor #FEFEFE
+skinparam sequenceArrowThickness 2
+skinparam roundcorner 8
+skinparam sequenceParticipant underline
+
+actor User
+participant "Browser" as Browser
+participant "PlantUML Server" as Server
+
+User -> Browser: edit code
+activate Browser
+Browser -> Browser: encode + deflate
+Browser -> Server: GET /svg/{hash}
+activate Server
+Server --> Browser: SVG
+deactivate Server
+Browser --> User: show diagram
+deactivate Browser
+
+note right of Browser
+  Zero install.
+  Just open the HTML file.
+end note
+@enduml`;
+      renderNow();
+    }
+
+    function copyCode() {
+      navigator.clipboard.writeText($code.value).then(() => {
+        $status.textContent = "Copied to clipboard";
+        setTimeout(() => $status.textContent = "Ready", 1500);
+      });
+    }
+
+    // Live preview (debounced)
+    $code.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(render, 500);
+    });
+
+    // First paint
+    render();
+  </script>
+</body>
+</html>
